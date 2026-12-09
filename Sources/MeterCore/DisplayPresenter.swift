@@ -60,12 +60,13 @@ public struct DisplayPresenter: Sendable {
             lastGeneratingAt = nil
             result.fraction = 0
             result.tint = .none
-            result.summary = "Ollama is not running"
+            let servers = model.servers ?? [ModelServer.ollama.rawValue]
+            result.summary = "\(ModelServer.sentenceList(servers)) \(servers.count > 1 ? "aren't" : "isn't") running"
 
         case .loading:
             result.tint = .gpu
             result.text = "load"
-            result.summary = "Ollama is loading a model"
+            result.summary = "\(model.serverName) is loading a model"
 
         case .generating:
             if let tps = snapshot.liveTPS { lastTPS = tps }
@@ -96,8 +97,8 @@ public struct DisplayPresenter: Sendable {
         case .idle:
             applyHold(to: &result, at: now)
             result.summary = model.models.isEmpty
-                ? "Ollama is idle with no model loaded"
-                : "Ollama is idle with \(model.models[0].name) loaded"
+                ? "\(model.serverName) is idle with no model loaded"
+                : "\(model.serverName) is idle with \(model.models[0].name) loaded"
         }
         return result
     }

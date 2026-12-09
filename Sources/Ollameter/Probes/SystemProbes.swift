@@ -134,7 +134,7 @@ actor HardwareSampler {
     }
 
     /// GPU load is always read for the menu bar. The rest is only needed while the window is open.
-    func sample(detail: Bool, runners: [RunnerProcess]) -> (HardwareSample, RunnerStats?) {
+    func sample(detail: Bool, processes: [pid_t]) -> (HardwareSample, RunnerStats?) {
         var sample = HardwareSample()
         if let gpu = GPUReader.read() {
             sample.gpuUtilization = gpu.utilization
@@ -146,11 +146,11 @@ actor HardwareSampler {
         sample.dieTemperature = thermal.hottestDie()
         sample.swapUsed = SystemReader.swapUsed()
         sample.memoryPressure = SystemReader.memoryPressure()
-        return (sample, runnerStats(for: runners))
+        return (sample, runnerStats(for: processes))
     }
 
-    private func runnerStats(for runners: [RunnerProcess]) -> RunnerStats? {
-        guard !runners.isEmpty else {
+    private func runnerStats(for processes: [pid_t]) -> RunnerStats? {
+        guard !processes.isEmpty else {
             cpuBaselines.removeAll()
             return nil
         }
@@ -158,11 +158,11 @@ actor HardwareSampler {
         var totalPercent: Double?
         var totalResident: UInt64 = 0
         var nextBaselines: [pid_t: (time: Date, nanoseconds: UInt64)] = [:]
-        for runner in runners {
-            guard let usage = ProcessProbe.usage(of: runner.pid) else { continue }
+        for pid in processes {
+            guard let usage = ProcessProbe.usage(of: pid) else { continue }
             totalResident += usage.resident
-            nextBaselines[runner.pid] = (now, usage.cpuNanoseconds)
-            if let baseline = cpuBaselines[runner.pid], usage.cpuNanoseconds >= baseline.nanoseconds {
+            nextBaselines[pid] = (now, usage.cpuNanoseconds)
+            if let baseline = cpuBaselines[pid], usage.cpuNanoseconds >= baseline.nanoseconds {
                 let elapsed = now.timeIntervalSince(baseline.time)
                 if elapsed > 0 {
                     let percent = Double(usage.cpuNanoseconds - baseline.nanoseconds) / 1e9 / elapsed * 100

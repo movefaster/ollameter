@@ -120,7 +120,7 @@ struct MeterContent: View {
                 HardwareSection(model: model)
                 if model.models.count > 1 {
                     Hairline()
-                    ModelsSection(models: model.models, now: model.now)
+                    ModelsSection(models: model.models, now: model.now, namesServers: model.namesServers)
                 }
                 if !model.visibleNotices.isEmpty {
                     Hairline()
@@ -130,7 +130,7 @@ struct MeterContent: View {
                     Hairline()
                     RequestsSection(requests: Array(model.requests.prefix(6)), now: model.now)
                 }
-                FooterSection(stats: model.stats)
+                FooterSection(stats: model.stats, now: model.now)
             }
         }
         .padding(.horizontal, MeterLayout.gutter)
@@ -184,7 +184,7 @@ private struct HeaderSection: View {
 
     private var details: String {
         guard let loaded = model.models.first else {
-            return model.version.map { "Ollama \($0)" } ?? "Ollama"
+            return model.version.map { "\(model.serverName) \($0)" } ?? model.serverName
         }
         var parts = [loaded.parameterSize, loaded.quantization].compactMap { $0 }
         if let context = loaded.contextLength { parts.append("\(Format.compactTokens(context)) ctx") }
@@ -232,10 +232,18 @@ private struct HeaderSection: View {
                         .foregroundStyle(theme.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    // A Mac with more than one server says which one this model is on, in compact mode too.
+                    if model.namesServers, let loaded = model.models.first {
+                        Text(ModelServer.displayName(for: loaded.server))
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.ink2)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                     Spacer(minLength: 0)
                     // Sharing is read-only, so only this Mac's models can be unloaded.
                     if model.remote == nil, let name = model.models.first?.name {
-                        UnloadButton(model: model, name: name, onPress: onUnload)
+                        UnloadButton(model: model, name: name, server: model.serverName, onPress: onUnload)
                     }
                 }
                 // Keeps the window from changing height when the button comes and goes.
@@ -269,8 +277,8 @@ private struct HostLabel: View {
         }
         .help(
             heading.isLocal
-                ? "This Mac's Ollama. Right-click the menu bar icon to choose which computers to show."
-                : "\(heading.host)'s Ollama. Right-click the menu bar icon to choose which computers to show.")
+                ? "This Mac. Right-click the menu bar icon to choose which computers to show."
+                : "\(heading.host). Right-click the menu bar icon to choose which computers to show.")
         .accessibilityElement(children: .combine)
         .accessibilityLabel(heading.isLocal ? "\(heading.host), this Mac" : heading.host)
     }
@@ -279,6 +287,7 @@ private struct HostLabel: View {
 private struct UnloadButton: View {
     let model: MeterViewModel
     let name: String
+    let server: String
     let onPress: (String) -> Void
 
     @Environment(\.theme) private var theme
@@ -310,8 +319,8 @@ private struct UnloadButton: View {
         case .ready, .confirming:
             return "Unload \(name) from memory now. Its saved prompts go too, so the next request reads its whole prompt again."
         case .working: return "Available when the model is idle."
-        case .unloading: return "Waiting for Ollama to free the model's memory."
-        case .failed: return "Ollama didn't unload the model. Click to try again."
+        case .unloading: return "Waiting for \(server) to free the model's memory."
+        case .failed: return "\(server) didn't unload the model. Click to try again."
         }
     }
 
@@ -379,8 +388,10 @@ private struct HeroSection: View {
         let snapshot = model.snapshot
         switch phase {
         case .offline:
-            guard let remote = model.remote else { return "Ollama isn't running on this Mac." }
-            return remote.problem ?? "Ollama isn't running on \(remote.host)."
+            let servers = model.servers ?? [ModelServer.ollama.rawValue]
+            let running = "\(ModelServer.sentenceList(servers)) \(servers.count > 1 ? "aren't" : "isn't") running"
+            guard let remote = model.remote else { return "\(running) on this Mac." }
+            return remote.problem ?? "\(running) on \(remote.host)."
         case .loading:
             return "Moving the model into memory."
         case .idle:
@@ -736,6 +747,7 @@ private struct PressureTile: View {
 private struct ModelsSection: View {
     let models: [LoadedModel]
     let now: Date
+    let namesServers: Bool
 
     @Environment(\.theme) private var theme
 
@@ -758,6 +770,7 @@ private struct ModelsSection: View {
 
     private func summary(_ model: LoadedModel) -> String {
         var text = Format.bytes(model.size)
+        if namesServers { text = "\(ModelServer.displayName(for: model.server)) · \(text)" }
         if let expires = model.expiresAt, expires > now {
             text += " · \(Format.countdown(expires.timeIntervalSince(now)))"
         }
@@ -850,12 +863,20 @@ private struct RequestsSection: View {
 
 private struct FooterSection: View {
     let stats: SessionStats
+    let now: Date
+
+    /// Counting starts when the model loads, or when this Mac started watching if that was later.
+    private var since: String {
+        guard let since = stats.since else { return "Since this model loaded" }
+        let sameDay = Calendar.current.isDate(since, inSameDayAs: now)
+        return "Since " + since.formatted(sameDay ? .dateTime.hour().minute() : .dateTime.month().day().hour().minute())
+    }
 
     @Environment(\.theme) private var theme
 
     var body: some View {
         if stats.requests > 0 {
-            Text("Since this model loaded: \(Format.integer(stats.requests)) requests, \(Format.integer(stats.generatedTokens)) tokens generated")
+            Text("\(since): \(Format.integer(stats.requests)) requests, \(Format.integer(stats.generatedTokens)) tokens generated")
                 .font(.system(size: 11))
                 .foregroundStyle(theme.ink2)
                 .lineLimit(1)

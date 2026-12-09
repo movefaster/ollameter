@@ -1,6 +1,6 @@
 # Ollameter
 
-A live meter for [Ollama](https://ollama.com) on Apple Silicon Macs and Windows PCs: a menu bar or tray gauge and an always-on-top window. It shows live tokens per second, how far along a prompt is, GPU load and power, context and prompt cache use, and the timings of recent requests.
+A live meter for [Ollama](https://ollama.com) on Apple Silicon Macs and Windows PCs, and for [oMLX](https://github.com/jundot/omlx) on Macs: a menu bar or tray gauge and an always-on-top window. It shows live tokens per second, how far along a prompt is, GPU load and power, context and prompt cache use, and the timings of recent requests.
 
 <img src="docs/window.png" alt="The Ollameter window while a model generates" width="400">
 
@@ -10,6 +10,8 @@ A live meter for [Ollama](https://ollama.com) on Apple Silicon Macs and Windows 
 - **Notification area (Windows):** the same ring. A tray icon has no room for text, so the speed is in its tooltip and the window.
 - **Window:** generation and prompt speed, time to first token, cache reuse, context and prompt cache fill, GPU power and temperature, memory and recent requests. The chevron switches to a compact view with just the headline numbers.
 - **Unload button:** frees the loaded model's memory without waiting for its keep-alive to run out. It asks for a second click, since reloading a large model and rereading its prompts takes a while, and it's disabled while the model is working.
+
+On a Mac that runs both Ollama and oMLX, the window and icon follow whichever is busier, and each loaded model is tagged with its server. Statistics follow the server shown.
 
 Left-click the icon to show or hide the window. Right-click it for the menu. The window stays above other windows until you uncheck **Keep Window on Top** there. On Windows it never takes focus from the app you're using, and you can drag it anywhere.
 
@@ -38,6 +40,7 @@ curl -N http://studio.local:11480/v1/events # every update, as server-sent event
 - **Mac:** Apple Silicon with macOS 14 or later.
 - **PC:** Windows 11, or a recent Windows 10, on x64 or ARM64. Finding other computers uses the Bonjour support built into recent Windows 10 builds and Windows 11; without it, add them by name or address. NVIDIA GPUs report load, memory, power and temperature. Other GPUs report load and memory only.
 - Ollama on the same computer at `127.0.0.1:11434`. Only models on Ollama's llama.cpp runner are measured; a model on the MLX runner reads as idle.
+- Or oMLX on the same Mac, with an API key set. Ollameter finds oMLX's port and key in its `settings.json`, so there's nothing to configure.
 
 ## Install
 
@@ -58,6 +61,7 @@ Ollameter needs no special permissions.
 - **llama-server's `/slots` endpoint** gives per-token counts while a request runs. Ollama starts llama-server on a random port, which Ollameter reads from the process list.
 - **Ollama's `server.log`** gives each prompt's size and progress, final timings and the prompt cache's state. It's `~/.ollama/logs/server.log` on a Mac and `%LOCALAPPDATA%\Ollama\server.log` on Windows.
 - **Ollama's `/api/ps`** lists loaded models. It's polled sparingly, because every call adds a line to the server log.
+- **oMLX's admin activity endpoint**, the one its own dashboard polls, gives each request's prompt progress and live speed, and which models are loading or loaded. Ollameter reads oMLX's API key from `~/.omlx/settings.json` (or wherever `OMLX_BASE_PATH` or the oMLX app points) and sends it only to oMLX on the same Mac. oMLX's running totals give each finished request's exact token counts; its timings are as close as Ollameter's polling, a quarter second while requests are coming in. None of these calls write to oMLX's log. The unload button asks oMLX to unload its model, as its dashboard does.
 - **On a Mac, IOReport and IOHID** give GPU power and the SoC die temperature.
 - **On a PC, NVML**, which NVIDIA's driver installs, gives GPU load, memory, power and temperature. Without it, Windows' GPU performance counters give load and memory.
 

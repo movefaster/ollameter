@@ -49,7 +49,8 @@ final class OllamaClient {
     }
 }
 
-/// Runs the sampling loop and publishes one view model for the menu bar and the window.
+/// Runs the sampling loop and publishes one view model for the menu bar and the window. It reads Ollama and,
+/// where it's installed, oMLX, and shows whichever is busiest.
 @MainActor
 final class Monitor: ObservableObject {
     @Published private(set) var model = MeterViewModel()
@@ -78,7 +79,10 @@ final class Monitor: ObservableObject {
     private let tailer: LogTailer
     private let client: OllamaClient
     private let sampler = HardwareSampler()
+    private let omlx = OMLXMonitor()
     private var loop: Task<Void, Never>?
+    /// The server whose numbers are shown. It changes when the other one gets busier.
+    private var focus = ModelServer.ollama
 
     private var scan = ProcessScan()
     private var models: [LoadedModel] = []
@@ -129,6 +133,13 @@ final class Monitor: ObservableObject {
     }
 
     private func unload(_ name: String) async {
+        // The button belongs to the first model shown, which is the shown server's.
+        let onOMLX = omlx.loadedModels(at: Date()).contains { $0.name == name }
+            && (focus == .omlx || !models.contains { $0.name == name })
+        if onOMLX {
+            await unloadFromOMLX(name)
+            return
+        }
         setUnloadState(.unloading(model: name), expiringAfter: Self.unloadTimeout)
         // What the window showed can be a moment old, so both are checked again right before acting.
         await pollSlots()
@@ -146,6 +157,22 @@ final class Monitor: ObservableObject {
         }
         // On success the state stays at unloading until /api/ps stops listing the model.
         if await !client.unload(model: name) { showUnloadFailure(name) }
+    }
+
+    private func unloadFromOMLX(_ name: String) async {
+        setUnloadState(.unloading(model: name), expiringAfter: Self.unloadTimeout)
+        // oMLX aborts a model's requests when it unloads it, so it's checked again right before acting.
+        await omlx.refresh()
+        guard !omlx.snapshot(at: Date()).phase.isBusy else {
+            setUnloadState(.ready)
+            return
+        }
+        guard omlx.loadedModels(at: Date()).contains(where: { $0.name == name }) else {
+            setUnloadState(.ready)
+            return
+        }
+        // On success the state stays at unloading until oMLX stops listing the model.
+        if await !omlx.unload(model: name) { showUnloadFailure(name) }
     }
 
     private func showUnloadFailure(_ name: String) {
@@ -177,12 +204,14 @@ final class Monitor: ObservableObject {
         await refreshProcesses()
         await refreshModelsIfNeeded()
         await pollSlots()
+        await omlx.refresh()
 
         let online = scan.ollamaRunning && apiReachable
         let snapshot = engine.snapshot(at: Date(), online: online)
         let hardwareRefreshed = await refreshHardwareIfDue()
         publish(snapshot, appendHistory: hardwareRefreshed)
-        return snapshot.phase.isBusy ? Self.busyInterval : Self.idleInterval
+        let busy = model.snapshot.phase.isBusy || snapshot.phase.isBusy || omlx.isRecentlyActive
+        return busy ? Self.busyInterval : Self.idleInterval
     }
 
     private func refreshProcesses() async {
@@ -242,7 +271,9 @@ final class Monitor: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastHardware) >= Self.hardwareInterval else { return false }
         lastHardware = now
-        let (sample, stats) = await sampler.sample(detail: wantsDetail, runners: scan.runners)
+        // The runner figures are for the server shown: Ollama's llama-server runners, or oMLX's one process.
+        let processes = focus == .omlx ? omlx.processID.map { [$0] } ?? [] : scan.runners.map(\.pid)
+        let (sample, stats) = await sampler.sample(detail: wantsDetail, processes: processes)
         hardware = sample
         runnerStats = stats
         return true
@@ -255,24 +286,48 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func publish(_ snapshot: LiveSnapshot, appendHistory: Bool) {
+    private func publish(_ ollamaSnapshot: LiveSnapshot, appendHistory: Bool) {
+        let now = Date()
+        let omlxSnapshot = omlx.snapshot(at: now)
+        let omlxModels = omlx.loadedModels(at: now)
+        var candidates = [ServerFocus.Candidate(server: .ollama, phase: ollamaSnapshot.phase, hasModels: !models.isEmpty)]
+        if omlx.isInstalled {
+            candidates.append(ServerFocus.Candidate(server: .omlx, phase: omlxSnapshot.phase, hasModels: !omlxModels.isEmpty))
+        }
+        focus = ServerFocus.choose(current: focus, among: candidates)
+
         var next = MeterViewModel()
-        next.now = Date()
-        next.snapshot = snapshot
-        next.stats = engine.tracker.stats
-        next.requests = engine.tracker.recent
-        next.notices = engine.tracker.notices
-        next.models = models
-        next.version = version
+        next.now = now
+        next.server = focus.rawValue
+        next.servers = omlx.isInstalled ? candidates.map(\.server.rawValue) : nil
         next.hardware = hardware
         next.runner = runnerStats
-        next.promptCache = engine.tracker.promptCache
+        switch focus {
+        case .ollama:
+            next.snapshot = ollamaSnapshot
+            next.stats = engine.tracker.stats
+            next.requests = engine.tracker.recent
+            next.notices = engine.tracker.notices + omlx.notices(at: now)
+            next.models = models + omlxModels
+            next.version = version
+            next.promptCache = engine.tracker.promptCache
+        case .omlx:
+            next.snapshot = omlxSnapshot
+            next.stats = omlx.tracker.stats
+            next.requests = omlx.tracker.recent
+            next.notices = omlx.notices(at: now) + engine.tracker.notices
+            next.models = omlxModels + models
+            next.version = omlx.version
+        }
+        if case .unloading(let name) = unloadState, !next.models.contains(where: { $0.name == name }) {
+            setUnloadState(.ready)
+        }
         next.display = presenter.present(next)
         // A request that starts while the button is armed shouldn't leave it armed for when it ends.
         if next.isWorking, case .confirming = unloadState { setUnloadState(.ready) }
         next.unload = unloadState
         if appendHistory {
-            let shownTPS = next.display.displayPhase == .generating ? snapshot.liveTPS ?? next.display.heldTPS ?? 0 : 0
+            let shownTPS = next.display.displayPhase == .generating ? next.snapshot.liveTPS ?? next.display.heldTPS ?? 0 : 0
             append(shownTPS, to: &tpsHistory)
             append(hardware.gpuUtilization ?? 0, to: &gpuHistory)
         }

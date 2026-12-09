@@ -57,7 +57,7 @@ final class StatusItemController: NSObject {
         lastShown = shown
         button.image = MenuBarRenderer.image(for: primary, appearance: appearance)
         button.toolTip = lines.joined(separator: "\n")
-        button.setAccessibilityLabel("Ollama: " + lines.joined(separator: ". "))
+        button.setAccessibilityLabel("Ollameter: " + lines.joined(separator: ". "))
     }
 
     /// The menu's items as text, for the self-test.

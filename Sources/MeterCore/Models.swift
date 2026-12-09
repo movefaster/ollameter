@@ -131,6 +131,9 @@ public struct SessionStats: Equatable, Sendable, Codable {
     public var generationMilliseconds = 0.0
     public var firstTokenMin: Double?
     public var firstTokenMax: Double?
+    /// When counting began, for servers whose history can't be read back to the model's load. Nil means
+    /// the statistics cover everything since the model loaded.
+    public var since: Date?
     private var firstTokenSum = 0.0
 
     public var firstTokenAverage: Double? {
@@ -249,10 +252,12 @@ public struct LoadedModel: Equatable, Sendable, Identifiable, Codable {
     public var expiresAt: Date?
     public var parameterSize: String?
     public var quantization: String?
+    /// The server running it, as a `ModelServer` raw value. Nil means Ollama.
+    public var server: String?
 
     public init(
         name: String, size: UInt64, sizeVRAM: UInt64, contextLength: Int?, expiresAt: Date?,
-        parameterSize: String?, quantization: String?
+        parameterSize: String?, quantization: String?, server: String? = nil
     ) {
         self.name = name
         self.size = size
@@ -261,6 +266,7 @@ public struct LoadedModel: Equatable, Sendable, Identifiable, Codable {
         self.expiresAt = expiresAt
         self.parameterSize = parameterSize
         self.quantization = quantization
+        self.server = server
     }
 }
 
@@ -314,6 +320,11 @@ public struct MeterViewModel: Equatable, Sendable, Codable {
     /// What the computer the numbers come from runs, from its frames. Nil for this Mac and for Macs running
     /// versions of Ollameter that didn't say.
     public var platform: String?
+    /// The server these numbers come from, as a `ModelServer` raw value. A Mac that runs more than one shows
+    /// whichever is busiest. Nil means Ollama, which is all that versions before oMLX support read.
+    public var server: String?
+    /// Every server this computer reads. Nil means Ollama alone.
+    public var servers: [String]?
 
     public init() {}
 
@@ -321,8 +332,13 @@ public struct MeterViewModel: Equatable, Sendable, Codable {
     // with the frame, so they aren't part of the model that's shared.
     private enum CodingKeys: String, CodingKey {
         case now, snapshot, display, stats, requests, notices, models, version, hardware, runner, promptCache
-        case tpsHistory, gpuHistory
+        case tpsHistory, gpuHistory, server, servers
     }
+
+    public var serverName: String { ModelServer.displayName(for: server) }
+
+    /// True when the computer reads more than one server, so each model's server is worth naming.
+    public var namesServers: Bool { (servers?.count ?? 1) > 1 }
 
     /// A PC reads its GPU's own temperature and memory, where a Mac reads the SoC die and shares memory.
     public var isFromWindows: Bool { platform == SharedFrame.windowsPlatform }

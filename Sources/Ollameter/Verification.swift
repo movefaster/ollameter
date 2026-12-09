@@ -115,6 +115,32 @@ enum Fixtures {
         return model
     }
 
+    /// The same numbers from a Mac that runs oMLX as well as Ollama, with oMLX's model the one shown.
+    static func omlx(_ model: MeterViewModel, ollamaModelToo: Bool = false) -> MeterViewModel {
+        var model = model
+        let ollamaModels = model.models
+        model.server = ModelServer.omlx.rawValue
+        model.servers = [ModelServer.ollama.rawValue, ModelServer.omlx.rawValue]
+        model.version = "0.8.5"
+        model.promptCache = nil
+        model.stats.since = model.now.addingTimeInterval(-5_400)
+        model.models = [
+            LoadedModel(
+                name: "Llama-3.3-70B-Instruct-4bit", size: 39_710_000_000, sizeVRAM: 39_710_000_000,
+                contextLength: 131_072, expiresAt: nil, parameterSize: nil, quantization: nil,
+                server: ModelServer.omlx.rawValue)
+        ]
+        if ollamaModelToo { model.models += ollamaModels }
+        model.snapshot.contextSize = model.snapshot.contextSize.map { _ in 131_072 }
+        return model
+    }
+
+    static func offlineWithOMLX() -> MeterViewModel {
+        var model = offline()
+        model.servers = [ModelServer.ollama.rawValue, ModelServer.omlx.rawValue]
+        return model
+    }
+
     /// Every optional section at once, to expose layout collisions.
     static func crowded() -> MeterViewModel {
         var model = generating()
@@ -173,6 +199,12 @@ enum Renderer {
             ("compact-remote-connecting", Fixtures.remote(.connecting), true),
             ("compact-remote-unreachable", Fixtures.remote(.unreachable), true),
             ("compact-remote-incompatible", Fixtures.remote(.incompatible(app: "0.3.0")), true),
+            ("omlx", Fixtures.omlx(Fixtures.generating()), false),
+            ("omlx-prefill", Fixtures.omlx(Fixtures.prefill()), false),
+            ("omlx-both-loaded", Fixtures.omlx(Fixtures.idle(), ollamaModelToo: true), false),
+            ("offline-both", Fixtures.offlineWithOMLX(), false),
+            ("compact-omlx", Fixtures.omlx(Fixtures.generating()), true),
+            ("compact-omlx-prefill", Fixtures.omlx(Fixtures.prefill()), true),
         ]
         // Several computers at once: this Mac, a busy one, and a third in various states. Mixed has a PC too.
         let watching: [(String, [MeterViewModel], Bool)] = [
@@ -202,6 +234,8 @@ enum Renderer {
             print("live generated: \(monitor.model.snapshot.generatedTokens ?? -1)")
             print("live requests: \(monitor.model.stats.requests)")
             print("live model: \(monitor.model.models.first?.name ?? "none")")
+            print("live server: \(monitor.model.serverName) of \(monitor.model.servers ?? ["ollama"])")
+            print("live models: \(monitor.model.models.map { "\($0.name) [\($0.server ?? "ollama")]" })")
             print("live gpu: \(monitor.model.hardware)")
             print("live runner: \(String(describing: monitor.model.runner))")
         }
@@ -290,7 +324,7 @@ enum SelfTest {
     ) {
         let monitor = hub.monitor
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var trace = "seconds,snapshot,display,text,dimmed,liveTPS,panelHeight,footprintMB,task,promptFraction,remote\n"
+        var trace = "seconds,server,snapshot,display,text,dimmed,liveTPS,panelHeight,footprintMB,task,promptFraction,remote\n"
         let start = Date()
         let forward = hub.onUpdate
         hub.onUpdate = {
@@ -299,7 +333,7 @@ enum SelfTest {
             let elapsed = String(format: "%.2f", Date().timeIntervalSince(start))
             let tps = model.snapshot.liveTPS.map { String(format: "%.1f", $0) } ?? ""
             let display = model.display
-            trace += "\(elapsed),\(model.snapshot.phase.rawValue),\(display.displayPhase.rawValue),"
+            trace += "\(elapsed),\(model.serverName),\(model.snapshot.phase.rawValue),\(display.displayPhase.rawValue),"
                 + "\(display.text ?? ""),\(display.textDimmed),\(tps),\(Int(panel.frame.height)),\(footprintMegabytes()),"
                 + "\(model.snapshot.task.map(String.init) ?? ""),\(model.snapshot.promptFraction.map { String(format: "%.4f", $0) } ?? ""),"
                 + hub.models.map { "\($0.remote?.host ?? "local"):\($0.remote.map { "\($0.status)" } ?? "ok")" }
@@ -381,6 +415,11 @@ enum SelfTest {
                         "status": model.remote.map { String(describing: $0.status) } ?? "local",
                         "phase": model.display.displayPhase.rawValue,
                         "model": model.models.first?.name ?? "none",
+                        "server": model.serverName,
+                        "servers": (model.servers ?? ["ollama"]).joined(separator: ","),
+                        "loaded": model.models.map { "\($0.name) [\(ModelServer.displayName(for: $0.server))]" }
+                            .joined(separator: "; "),
+                        "summary": model.display.summary,
                     ]
                 },
                 "primaryHost": hub.primary.remote?.host ?? "this Mac",
@@ -409,6 +448,14 @@ enum SelfTest {
                 "statusTooltip": button?.toolTip ?? "",
                 "requestsSeen": hub.primary.stats.requests,
                 "lastRequestTPS": hub.primary.requests.first?.generationTPS ?? -1,
+                "recentRequests": hub.primary.requests.prefix(5).map { request -> [String: Any] in
+                    [
+                        "prompt": request.promptTokens, "cached": request.cachedTokens,
+                        "promptMs": Int(request.promptMilliseconds), "promptTPS": Int(request.promptTPS),
+                        "generated": request.generatedTokens, "generationMs": Int(request.generationMilliseconds),
+                        "generationTPS": (request.generationTPS * 10).rounded() / 10,
+                    ]
+                },
             ]
             if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: directory.appendingPathComponent("report.json"))
