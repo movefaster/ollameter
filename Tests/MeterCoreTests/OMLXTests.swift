@@ -281,6 +281,69 @@ final class OMLXTrackerTests: XCTestCase {
         XCTAssertEqual(loaded.sizeVRAM, loaded.size, "unified memory is all the GPU's")
     }
 
+    func testListsTheModelInUseFirst() {
+        func two(firstIdle: Double, second: OMLXActivity.Model) -> OMLXActivity {
+            OMLXActivity(models: [
+                OMLXActivity.Model(
+                    id: "first", size: 8_000, isLoading: false, waiting: [], prefilling: [], generating: [],
+                    idleSeconds: firstIdle, ttlRemaining: nil),
+                second,
+            ])
+        }
+        func second(idle: Double, generating: [OMLXActivity.Generation] = []) -> OMLXActivity.Model {
+            OMLXActivity.Model(
+                id: "second", size: 4_000, isLoading: false, waiting: [], prefilling: [], generating: generating,
+                idleSeconds: idle, ttlRemaining: nil)
+        }
+        func names(_ tracker: OMLXTracker, _ seconds: Double) -> [String] {
+            tracker.loadedModels(at: at(seconds), contextLengths: lengths).map(\.name)
+        }
+
+        var tracker = started()
+        // oMLX lists models in the order they loaded, but the one generating is the one the header names.
+        let busy = OMLXActivity.Generation(id: "a", elapsed: 1, generatedTokens: 10, tokensPerSecond: 40, promptTokens: 500)
+        _ = tracker.update(two(firstIdle: 600, second: second(idle: 0, generating: [busy])), at: at(1))
+        XCTAssertEqual(tracker.activeModel(at: at(1)), "second")
+        XCTAssertEqual(names(tracker, 1), ["second", "first"])
+
+        // Once idle, the one used last stays first.
+        _ = tracker.update(two(firstIdle: 601, second: second(idle: 0.5)), at: at(2))
+        XCTAssertEqual(names(tracker, 2), ["second", "first"])
+
+        // A request on the other model brings it to the front.
+        var reading = two(firstIdle: 0, second: second(idle: 3))
+        reading.models[0].generating = [
+            OMLXActivity.Generation(id: "b", elapsed: 1, generatedTokens: 10, tokensPerSecond: 40, promptTokens: 500)
+        ]
+        _ = tracker.update(reading, at: at(5))
+        XCTAssertEqual(names(tracker, 5), ["first", "second"])
+
+        // While a request waits unlisted, the model it took is the one in use.
+        _ = tracker.update(two(firstIdle: 2, second: second(idle: 0)), at: at(8))
+        XCTAssertEqual(names(tracker, 8), ["second", "first"])
+    }
+
+    func testARequestAlreadyUnderWayIsNotTimed() {
+        // The first reading after connecting shows a request that began at some unknown time before it.
+        var tracker = OMLXTracker(startedAt: t0)
+        tracker.settle(totals: baseline, at: at(0))
+        _ = tracker.update(generating(20, elapsed: 0.5), at: at(1))
+        _ = tracker.update(generating(60, elapsed: 1.5), at: at(2))
+        XCTAssertTrue(tracker.update(model(), at: at(3)))
+        tracker.settle(
+            totals: OMLXTotals(requests: 11, promptTokens: 13_000, completionTokens: 160, cachedTokens: 500), at: at(3))
+        XCTAssertTrue(tracker.recent.isEmpty)
+        XCTAssertNil(tracker.stats.firstTokenMin, "a made-up time to first token would skew the statistics")
+
+        // The next one starts between readings, so it's timed as usual.
+        _ = tracker.update(generating(20, elapsed: 0.5, id: "b"), at: at(5))
+        XCTAssertTrue(tracker.update(model(), at: at(6)))
+        tracker.settle(
+            totals: OMLXTotals(requests: 12, promptTokens: 26_000, completionTokens: 300, cachedTokens: 1_000), at: at(6))
+        XCTAssertEqual(tracker.recent.count, 1)
+        XCTAssertEqual(tracker.recent.first?.promptMilliseconds ?? 0, 750, accuracy: 1)
+    }
+
     func testMemoryPressureBecomesANotice() {
         var tracker = started()
         XCTAssertTrue(tracker.notices(at: at(0)).isEmpty)

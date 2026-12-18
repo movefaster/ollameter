@@ -304,6 +304,8 @@ public struct OMLXTracker: Sendable {
         var generatedTokens = 0
         var tokensPerSecond: Double?
         var lastSeen: Date
+        /// False for a request already under way when oMLX was first read, whose start can't be told.
+        var timed: Bool
     }
 
     private var inFlight: [String: Observed] = [:]
@@ -311,6 +313,8 @@ public struct OMLXTracker: Sendable {
     private var totals: OMLXTotals?
     private var lastReading: Date?
     private var startingSince: Date?
+    /// False when the model was already starting at the first reading, so `startingSince` is only a bound.
+    private var startingTimed = true
     private var startingTask: Int?
     private var nextTask = 1
     private var nextSequence = 0
@@ -343,13 +347,16 @@ public struct OMLXTracker: Sendable {
             guard let previous, previous < bound else { return bound }
             return previous.addingTimeInterval(bound.timeIntervalSince(previous) / 2)
         }
+        // Without an earlier reading, a request first seen under way may have begun at any time before it.
+        func startIsKnown() -> Bool { startingSince != nil ? startingTimed : previous != nil }
 
         var seen = Set<String>()
         for model in reading.models {
             for row in model.waiting {
                 seen.insert(row.id)
                 // A queued request says exactly when it arrived.
-                observe(row.id, model: model.id, startedAt: now.addingTimeInterval(-row.elapsed), at: now) {
+                let arrival = now.addingTimeInterval(-row.elapsed)
+                observe(row.id, model: model.id, startedAt: arrival, timed: true, exactStart: true, at: now) {
                     if $0.promptTokens == nil { $0.promptTokens = row.promptTokens }
                 }
             }
@@ -357,7 +364,7 @@ public struct OMLXTracker: Sendable {
                 seen.insert(row.id)
                 // The prefill clock starts after the first chunk, so the request began before it.
                 let listed = now.addingTimeInterval(-(row.elapsed ?? 0))
-                observe(row.id, model: model.id, startedAt: begunBefore(listed), at: now) {
+                observe(row.id, model: model.id, startedAt: begunBefore(listed), timed: startIsKnown(), at: now) {
                     $0.promptTokens = row.promptTokens ?? ($0.promptTokens ?? (row.cachedTokens ?? 0) + row.total)
                     if let cached = row.cachedTokens { $0.cachedTokens = cached }
                 }
@@ -365,7 +372,9 @@ public struct OMLXTracker: Sendable {
             for row in model.generating {
                 seen.insert(row.id)
                 let generationStart = now.addingTimeInterval(-(row.elapsed ?? 0))
-                observe(row.id, model: model.id, startedAt: begunBefore(generationStart), at: now) {
+                observe(
+                    row.id, model: model.id, startedAt: begunBefore(generationStart), timed: startIsKnown(), at: now
+                ) {
                     if $0.generationStartedAt == nil { $0.generationStartedAt = min(generationStart, now) }
                     if let prompt = row.promptTokens, prompt > 0 { $0.promptTokens = prompt }
                     $0.generatedTokens = max($0.generatedTokens, row.generatedTokens)
@@ -377,6 +386,7 @@ public struct OMLXTracker: Sendable {
         if reading.models.contains(where: \.isStarting) {
             if startingSince == nil {
                 startingSince = previous.map { $0.addingTimeInterval(now.timeIntervalSince($0) / 2) } ?? now
+                startingTimed = previous != nil
             }
             if startingTask == nil {
                 startingTask = nextTask
@@ -396,7 +406,8 @@ public struct OMLXTracker: Sendable {
     }
 
     private mutating func observe(
-        _ id: String, model: String, startedAt: Date, at now: Date, _ change: (inout Observed) -> Void
+        _ id: String, model: String, startedAt: Date, timed: Bool, exactStart: Bool = false, at now: Date,
+        _ change: (inout Observed) -> Void
     ) {
         var request: Observed
         if let existing = inFlight[id] {
@@ -407,8 +418,10 @@ public struct OMLXTracker: Sendable {
             if startingTask == nil { nextTask += 1 }
             startingTask = nil
             startingSince = nil
-            request = Observed(task: task, model: model, startedAt: startedAt, lastSeen: now)
+            request = Observed(task: task, model: model, startedAt: startedAt, lastSeen: now, timed: timed)
         }
+        // Later readings only bound the start of a request first seen under way, but an arrival time is exact.
+        if exactStart { request.timed = true }
         request.startedAt = min(request.startedAt, startedAt)
         request.lastSeen = now
         change(&request)
@@ -440,7 +453,8 @@ public struct OMLXTracker: Sendable {
     }
 
     private mutating func record(_ request: Observed, exact: OMLXTotals?, at now: Date) {
-        guard let generationStart = request.generationStartedAt else { return }
+        // Without a start, the time to first token would be a guess, and it would throw off the statistics.
+        guard request.timed, let generationStart = request.generationStartedAt else { return }
         if request.model != statsModel {
             if statsModel != nil { resetStats(at: now) }
             statsModel = request.model
@@ -551,9 +565,34 @@ public struct OMLXTracker: Sendable {
         return snapshot
     }
 
-    /// The loaded models, as the window lists them. oMLX models live in unified memory, so all of each is on the GPU.
+    /// The model the window is about: the one a request is using, in the same order `snapshot` looks, or else
+    /// the one used last.
+    public func activeModel(at now: Date) -> String? {
+        guard let models = activity?.models else { return nil }
+        if let busy = models.first(where: { !$0.generating.isEmpty })
+            ?? models.first(where: { !$0.prefilling.isEmpty }) ?? models.first(where: { !$0.waiting.isEmpty })
+        {
+            return busy.id
+        }
+        if let startingSince, now.timeIntervalSince(startingSince) < Self.startingLimit,
+            let starting = models.first(where: \.isStarting)
+        {
+            return starting.id
+        }
+        return models.filter { !$0.isLoading }.min { ($0.idleSeconds ?? .infinity) < ($1.idleSeconds ?? .infinity) }?.id
+    }
+
+    /// The loaded models, as the window lists them: the one in use first, since the header names the first, then
+    /// the rest from the most recently used. oMLX itself lists them in the order they loaded.
+    /// oMLX models live in unified memory, so all of each is on the GPU.
     public func loadedModels(at now: Date, contextLengths: [String: Int]) -> [LoadedModel] {
-        (activity?.models ?? []).filter { !$0.isLoading }.map { model in
+        let active = activeModel(at: now)
+        let loaded = (activity?.models ?? []).filter { !$0.isLoading }.enumerated().sorted { a, b in
+            if (a.element.id == active) != (b.element.id == active) { return a.element.id == active }
+            let (idleA, idleB) = (a.element.idleSeconds ?? .infinity, b.element.idleSeconds ?? .infinity)
+            return idleA != idleB ? idleA < idleB : a.offset < b.offset
+        }
+        return loaded.map(\.element).map { model in
             LoadedModel(
                 name: model.id, size: model.size, sizeVRAM: model.size, contextLength: contextLengths[model.id],
                 expiresAt: model.ttlRemaining.map { now.addingTimeInterval($0) }, parameterSize: nil,

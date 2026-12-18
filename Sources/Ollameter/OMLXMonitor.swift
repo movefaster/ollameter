@@ -112,14 +112,18 @@ final class OMLXMonitor {
         // A refused key is retried slowly, since oMLX logs every refusal.
         guard (isOnline && problem == nil) || now >= nextAttempt else { return }
 
-        switch await client.activity() {
+        let reading = await client.activity()
+        // oMLX measures the elapsed times as it answers, which under load can be well after the request went
+        // out, so the reading is dated when the answer arrived.
+        let readAt = Date()
+        switch reading {
         case .success(let activity):
             if !isOnline || problem != nil { await connected(client) }
             isOnline = true
             problem = nil
             // Requests are measured against the totals, so a first set is needed before any finish.
             if tracker.needsTotals { tracker.settle(totals: await client.totals(), at: Date()) }
-            if tracker.update(activity, at: now) {
+            if tracker.update(activity, at: readAt) {
                 tracker.settle(totals: await client.totals(), at: Date())
             }
             let ids = activity.models.filter { !$0.isLoading }.map(\.id)
