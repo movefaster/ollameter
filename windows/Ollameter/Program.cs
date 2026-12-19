@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Threading;
@@ -12,7 +13,12 @@ internal static class Program
     private const string ShowSignalName = @"Local\Ollameter.Show";
 
     [STAThread]
-    private static int Main(string[] arguments)
+    private static int Main(string[] arguments) =>
+        arguments is [NvmlHelper.Argument] ? NvmlHelper.Run() : RunApp(arguments);
+
+    /// <summary>Kept apart from <see cref="Main"/> so the GPU helper never loads WPF.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunApp(string[] arguments)
     {
         string? Value(string flag)
         {
@@ -366,6 +372,8 @@ internal sealed class SelfTest(
                 platform = model.Platform,
                 server = model.ServerName,
                 unload = model.Unload.Kind.ToString(),
+                gpuSource = hub.Monitor.GpuSource,
+                gpuHelper = hub.Monitor.GpuHelperProcess,
                 elapsed = model.Snapshot.PhaseElapsed,
                 loadFraction = model.Snapshot.LoadFraction,
                 notices = model.VisibleNotices.Select(notice => notice.Text),
@@ -383,6 +391,7 @@ internal sealed class SelfTest(
             frames = frames.Count,
             phases,
             gpuSource = hub.Monitor.GpuSource,
+            gpuHelperStarts = hub.Monitor.GpuHelperStarts,
             sources = hub.Sources.Select(source => source.StorageValue),
             sharing = hub.IsSharing,
             sharingStatus = hub.SharingStatus,

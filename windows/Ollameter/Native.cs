@@ -28,6 +28,53 @@ internal static class Native
     public const int NIN_SELECT = WM_USER;
     public const int NIN_KEYSELECT = WM_USER + 1;
 
+    public const uint SEM_FAILCRITICALERRORS = 0x0001;
+    public const uint SEM_NOGPFAULTERRORBOX = 0x0002;
+    public const uint SEM_NOOPENFILEERRORBOX = 0x8000;
+
+    [DllImport("kernel32.dll")]
+    public static extern uint SetErrorMode(uint mode);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr job, int kind, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION information, int length);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public nuint MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint PriorityClass, SchedulingClass;
+        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+        public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    /// <summary>
+    /// A job whose processes Windows ends when its handle closes. The handle is never closed here, so that's when
+    /// this program ends, however it does. Zero if there isn't one to be had.
+    /// </summary>
+    public static IntPtr CreateKillOnCloseJob()
+    {
+        const int ExtendedLimitInformation = 9;
+        const uint KillOnJobClose = 0x2000;
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return job;
+        var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION { LimitFlags = KillOnJobClose };
+        if (SetInformationJobObject(job, ExtendedLimitInformation, ref limits, Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())) return job;
+        CloseHandle(job);
+        return IntPtr.Zero;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT
     {

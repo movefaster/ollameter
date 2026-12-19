@@ -136,11 +136,10 @@ internal static class ProcessProbe
     }
 }
 
-internal readonly record struct GpuReading(double? Utilization, ulong? MemoryInUse, ulong? MemoryTotal, double? PowerWatts, double? Temperature);
-
 /// <summary>
 /// NVIDIA GPUs through NVML, which the driver installs. Its functions are looked up at runtime, so a PC without
-/// it costs these readings and nothing else.
+/// it costs these readings and nothing else. It can crash when the driver resets, so only
+/// <see cref="NvmlHelper"/>'s process uses this.
 /// </summary>
 internal sealed unsafe class NvmlReader
 {
@@ -182,13 +181,24 @@ internal sealed unsafe class NvmlReader
     private static IntPtr Export(IntPtr library, string name) =>
         NativeLibrary.TryGetExport(library, name, out var address) ? address : IntPtr.Zero;
 
+    /// <summary>Where the driver put NVML. Older drivers kept it in a folder of their own.</summary>
+    public static string? LibraryPath
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("OLLAMETER_NO_NVML") == "1") return null;
+            string[] places =
+            [
+                Path.Combine(Environment.SystemDirectory, "nvml.dll"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NVIDIA Corporation", "NVSMI", "nvml.dll"),
+            ];
+            return places.FirstOrDefault(File.Exists);
+        }
+    }
+
     public static NvmlReader? Create()
     {
-        if (Environment.GetEnvironmentVariable("OLLAMETER_NO_NVML") == "1") return null;
-        IntPtr library;
-        var fallback = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NVIDIA Corporation", "NVSMI", "nvml.dll");
-        if (!NativeLibrary.TryLoad("nvml.dll", out library) && !NativeLibrary.TryLoad(fallback, out library)) return null;
+        if (LibraryPath is not { } path || !NativeLibrary.TryLoad(path, out var library)) return null;
 
         var init = (delegate* unmanaged<int>)Export(library, "nvmlInit_v2");
         var count = (delegate* unmanaged<uint*, int>)Export(library, "nvmlDeviceGetCount_v2");
@@ -236,7 +246,7 @@ internal sealed unsafe class NvmlReader
 
 /// <summary>
 /// Any GPU's load and memory from the performance counters Task Manager reads. Used when NVML isn't there,
-/// such as on AMD and Intel GPUs. These give no power or temperature.
+/// such as on AMD and Intel GPUs, or keeps failing. These give no power or temperature.
 /// </summary>
 internal sealed class PdhGpuReader : IDisposable
 {
@@ -359,12 +369,15 @@ internal static class SystemReader
 internal sealed class HardwareSampler
 {
     private readonly SemaphoreSlim gate = new(1, 1);
-    private readonly Lazy<NvmlReader?> nvml = new(NvmlReader.Create);
+    private readonly NvmlHelper nvml = new();
     private PdhGpuReader? pdh;
     private bool triedPdh;
     private Dictionary<int, (DateTime Time, ulong CpuTime)> cpuBaselines = [];
 
-    public string GpuSource => nvml.Value is not null ? "nvml" : pdh is not null ? "pdh" : "none";
+    /// <summary>Where the last reading came from.</summary>
+    public string GpuSource { get; private set; } = "none";
+    public int? GpuHelperProcess => nvml.ProcessId;
+    public int GpuHelperStarts => nvml.Starts;
 
     public Task<ProcessScan> Scan() => Run(ProcessProbe.Scan);
 
@@ -388,13 +401,24 @@ internal sealed class HardwareSampler
 
     private GpuReading ReadGpu(bool detail)
     {
-        if (nvml.Value is { } reader) return reader.Read(detail);
+        if (nvml.Read(detail) is { } reading)
+        {
+            GpuSource = "nvml";
+            return reading;
+        }
+        GpuSource = "none";
+        // A helper that has only just gone will be back in a moment, which isn't worth a different set of figures.
+        if (nvml.IsAvailable && !nvml.IsStruggling) return default;
         if (!triedPdh)
         {
             triedPdh = true;
             pdh = PdhGpuReader.Create();
+            // Its first sample has just been taken, and a rate measured over no time at all reads as full load.
+            return default;
         }
-        return pdh?.Read() ?? default;
+        if (pdh is null) return default;
+        GpuSource = "pdh";
+        return pdh.Read();
     }
 
     private async Task<T> Run<T>(Func<T> work)

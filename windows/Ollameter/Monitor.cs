@@ -123,6 +123,8 @@ internal sealed class Monitor
     public bool WantsDetail { get; set; } = true;
 
     public string GpuSource => sampler.GpuSource;
+    public int? GpuHelperProcess => sampler.GpuHelperProcess;
+    public int GpuHelperStarts => sampler.GpuHelperStarts;
 
     public Monitor(MeterConfiguration? configuration = null)
     {
