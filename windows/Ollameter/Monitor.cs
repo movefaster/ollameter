@@ -66,12 +66,17 @@ internal sealed class OllamaClient
     }
 }
 
-/// <summary>Runs the sampling loop and publishes one view model for the tray icon and the window.</summary>
+/// <summary>
+/// Runs the sampling loop and publishes one view model for the tray icon and the window. It reads Ollama and, where
+/// it's installed, Magnitude, and shows whichever is busier.
+/// </summary>
 /// <remarks>Everything here runs on the UI thread. Probes and file reads go to the thread pool.</remarks>
 internal sealed class Monitor
 {
     private static readonly TimeSpan BusyInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan IdleInterval = TimeSpan.FromSeconds(1);
+    /// <summary>While only Magnitude is busy. Its requests have no live figures to keep up with.</summary>
+    private static readonly TimeSpan MagnitudeInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan HardwareInterval = TimeSpan.FromSeconds(1);
     // Every /api/ps call adds a line to Ollama's own log, so it is polled sparingly.
@@ -89,6 +94,9 @@ internal sealed class Monitor
     private readonly LogTailer tailer;
     private readonly OllamaClient client;
     private readonly HardwareSampler sampler = new();
+    private readonly MagnitudeMonitor magnitude = new();
+    /// <summary>The server whose numbers are shown. It changes when the other one gets busier.</summary>
+    private string focus = ModelServer.Ollama;
     private readonly CancellationTokenSource stopping = new();
 
     private ProcessScan scan = ProcessScan.None;
@@ -101,7 +109,7 @@ internal sealed class Monitor
     private DateTime lastHardware = DateTime.MinValue;
     private HardwareSample hardware = new();
     private RunnerStats? runnerStats;
-    private readonly List<double> tpsHistory = [];
+    private readonly SpeedHistory tpsHistory = new(MeterViewModel.HistoryLimit);
     private readonly List<double> gpuHistory = [];
     private UnloadState unloadState = UnloadState.Ready;
     private CancellationTokenSource? unloadExpiry;
@@ -182,7 +190,16 @@ internal sealed class Monitor
 
     private async Task Unload(string name)
     {
+        // The button belongs to the first model shown, which is the shown server's.
+        var server = Model.Models.FirstOrDefault(model => model.Name == name)?.Server;
         SetUnloadState(UnloadState.Unloading(name), UnloadTimeout);
+        if (server == ModelServer.Magnitude)
+        {
+            // On success the state stays at unloading until Magnitude stops listing the model.
+            if (await magnitude.Unload(name) is not { } stopped) SetUnloadState(UnloadState.Ready);
+            else if (!stopped) ShowUnloadFailure(name);
+            return;
+        }
         // What the window showed can be a moment old, so both are checked again right before acting.
         await PollSlots();
         if (engine.Snapshot(DateTimeOffset.UtcNow, online: true).Phase.IsBusy())
@@ -231,13 +248,15 @@ internal sealed class Monitor
         if (trace) Marks.Add("models");
         await PollSlots();
         if (trace) Marks.Add("slots");
+        await magnitude.Refresh();
+        if (trace) Marks.Add("magnitude");
 
         var online = scan.OllamaRunning && apiReachable;
         var snapshot = engine.Snapshot(DateTimeOffset.UtcNow, online);
         var hardwareRefreshed = await RefreshHardwareIfDue();
         if (trace) Marks.Add("hardware");
         Publish(snapshot, hardwareRefreshed);
-        return snapshot.Phase.IsBusy() ? BusyInterval : IdleInterval;
+        return snapshot.Phase.IsBusy() ? BusyInterval : magnitude.IsActive ? MagnitudeInterval : IdleInterval;
     }
 
     private async Task RefreshProcesses()
@@ -264,15 +283,14 @@ internal sealed class Monitor
             return;
         }
         var age = DateTime.UtcNow - lastModelRefresh;
-        if (!(unloadState.IsUnloading || (modelsStale && age >= ModelRefreshFloor) || age >= ModelRefreshCeiling)) return;
+        var unloading = unloadState.IsUnloading && models.Any(model => model.Name == unloadState.Model);
+        if (!(unloading || (modelsStale && age >= ModelRefreshFloor) || age >= ModelRefreshCeiling)) return;
         lastModelRefresh = DateTime.UtcNow;
         modelsStale = false;
         if (await client.LoadedModels() is { } loaded)
         {
             models = loaded;
             apiReachable = true;
-            if (unloadState.Kind == UnloadKind.Unloading && !loaded.Any(model => model.Name == unloadState.Model))
-                SetUnloadState(UnloadState.Ready);
             version ??= await client.Version();
         }
         else
@@ -307,7 +325,9 @@ internal sealed class Monitor
         var now = DateTime.UtcNow;
         if (now - lastHardware < HardwareInterval) return false;
         lastHardware = now;
-        (hardware, runnerStats) = await sampler.Sample(WantsDetail, scan.Runners);
+        // The runner figures are for the server shown.
+        var processes = focus == ModelServer.Magnitude ? scan.MagnitudeEngines : scan.Runners.Select(runner => runner.Pid).ToList();
+        (hardware, runnerStats) = await sampler.Sample(WantsDetail, processes);
         return true;
     }
 
@@ -317,34 +337,63 @@ internal sealed class Monitor
         if (history.Count > MeterViewModel.HistoryLimit) history.RemoveRange(0, history.Count - MeterViewModel.HistoryLimit);
     }
 
-    private void Publish(LiveSnapshot snapshot, bool appendHistory)
+    private void Publish(LiveSnapshot ollama, bool appendHistory)
     {
+        var now = DateTimeOffset.UtcNow;
+        var other = magnitude.Snapshot(now);
+        var otherModels = magnitude.Tracker.LoadedModels();
+        var otherNotices = magnitude.Notices(now);
+        List<ServerFocus.Candidate> candidates = [new(ModelServer.Ollama, ollama.Phase, models.Count > 0)];
+        if (magnitude.IsInstalled) candidates.Add(new(ModelServer.Magnitude, other.Phase, otherModels.Count > 0));
+        focus = ServerFocus.Choose(candidates.Any(candidate => candidate.Server == focus) ? focus : ModelServer.Ollama, candidates);
+
         var tracker = engine.Tracker;
         var next = new MeterViewModel
         {
-            Now = DateTimeOffset.UtcNow,
-            Snapshot = snapshot,
-            // The tracker keeps changing these, so the published model gets its own copies.
-            Stats = tracker.Stats.Clone(),
-            Requests = [.. tracker.Recent],
-            Notices = [.. tracker.Notices],
-            Models = [.. models],
-            Version = version,
+            Now = now,
+            Server = focus,
+            Servers = magnitude.IsInstalled ? candidates.Select(candidate => candidate.Server).ToList() : null,
             Hardware = hardware,
             Runner = runnerStats,
-            PromptCache = tracker.PromptCache?.Clone(),
         };
+        // The trackers keep changing these, so the published model gets its own copies.
+        if (focus == ModelServer.Magnitude)
+        {
+            next.Snapshot = other;
+            next.Stats = magnitude.Tracker.Stats.Clone();
+            next.Requests = [.. magnitude.Tracker.Recent];
+            next.Notices = [.. otherNotices, .. tracker.Notices];
+            next.Models = [.. otherModels, .. models];
+            next.Version = magnitude.Version;
+        }
+        else
+        {
+            next.Snapshot = ollama;
+            next.Stats = tracker.Stats.Clone();
+            next.Requests = [.. tracker.Recent];
+            next.Notices = [.. tracker.Notices, .. otherNotices];
+            next.Models = [.. models, .. otherModels];
+            next.Version = version;
+            next.PromptCache = tracker.PromptCache?.Clone();
+        }
+        if (unloadState.IsUnloading && !next.Models.Any(model => model.Name == unloadState.Model)) SetUnloadState(UnloadState.Ready);
         next.Display = presenter.Present(next);
         // A request that starts while the button is armed shouldn't leave it armed for when it ends.
         if (next.IsWorking && unloadState.Kind == UnloadKind.Confirming) SetUnloadState(UnloadState.Ready);
         next.Unload = unloadState;
         if (appendHistory)
         {
-            var shownTps = next.Display.DisplayPhase == Phase.Generating ? snapshot.LiveTps ?? next.Display.HeldTps ?? 0 : 0;
-            Append(shownTps, tpsHistory);
+            var shownTps = next.Display.DisplayPhase == Phase.Generating ? next.Snapshot.LiveTps ?? next.Display.HeldTps ?? 0 : 0;
+            tpsHistory.Add(shownTps, now);
             Append(hardware.GpuUtilization ?? 0, gpuHistory);
         }
-        next.TpsHistory = [.. tpsHistory];
+        foreach (var request in magnitude.TakeFinished())
+        {
+            // Magnitude only gives a request's speed at the end, so the chart gets it then, where it belongs.
+            if (focus == ModelServer.Magnitude && request is { FinishedAt: { } end, GeneratedTokens: >= SessionStats.GenerationMinTokens })
+                tpsHistory.Fill(end.AddMilliseconds(-request.GenerationMilliseconds), end, request.GenerationTps);
+        }
+        next.TpsHistory = tpsHistory.Values;
         next.GpuHistory = [.. gpuHistory];
         Model = next;
         Updated?.Invoke(next);

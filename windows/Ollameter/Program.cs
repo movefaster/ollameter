@@ -39,6 +39,7 @@ internal static class Program
         {
             SelfTestDirectory = Value("--self-test") is { } directory ? Path.GetFullPath(directory) : null,
             SelfTestSeconds = double.TryParse(Value("--seconds"), out var seconds) ? seconds : 8,
+            UnloadModel = Value("--unload-test"),
         };
         // Each --connect adds a computer: local, service:NAME or an address such as studio.local:11480.
         for (var index = 0; index < arguments.Length - 1; index++)
@@ -91,6 +92,7 @@ internal sealed class AppController
     {
         public string? SelfTestDirectory { get; init; }
         public double SelfTestSeconds { get; init; } = 8;
+        public string? UnloadModel { get; init; }
         /// <summary>For this run only: whose numbers to show, and whether to share.</summary>
         public List<MeterSource>? Sources { get; set; }
         public bool? Sharing { get; set; }
@@ -126,7 +128,7 @@ internal sealed class AppController
         window.RestoreVisibility();
         hub.Start();
         if (options.SelfTestDirectory is { } directory)
-            new SelfTest(directory, options.SelfTestSeconds, hub, window, BuildMenu, Quit).Start();
+            new SelfTest(directory, options.SelfTestSeconds, options.UnloadModel, hub, window, BuildMenu, Quit).Start();
     }
 
     public void ShowWindow()
@@ -285,14 +287,32 @@ internal sealed class AddressDialog : Window
 
 /// <summary>
 /// Runs the real app for a while, records every model it publishes, and writes a report and images of the window,
-/// so behavior can be checked without watching it.
+/// so behavior can be checked without watching it. Given a model to unload, it presses the unload button halfway
+/// through, and only if that's the sole model loaded.
 /// </summary>
 internal sealed class SelfTest(
-    string directory, double seconds, MeterHub hub, MeterWindow window, Func<PopupMenu> menu, Action quit)
+    string directory, double seconds, string? unloadModel, MeterHub hub, MeterWindow window, Func<PopupMenu> menu, Action quit)
 {
     private readonly List<string> frames = [];
     private readonly HashSet<string> phases = [];
     private DateTime started;
+    private string? unloadResult;
+
+    private async void PressUnload()
+    {
+        if (unloadModel is not { } name) return;
+        var loaded = hub.Monitor.Model.Models;
+        if (loaded.Count != 1 || loaded[0].Name != name || hub.Monitor.Model.IsWorking)
+        {
+            unloadResult = "skipped, because it isn't the only model loaded, or it's working";
+            return;
+        }
+        hub.PressUnload(name);
+        await Task.Delay(400);
+        var armed = hub.Monitor.Model.Unload.Kind;
+        hub.PressUnload(name);
+        unloadResult = $"{armed}, then {hub.Monitor.Model.Unload.Kind}";
+    }
 
     public void Start()
     {
@@ -305,6 +325,7 @@ internal sealed class SelfTest(
             half.Stop();
             Save(window.Capture(), "window-mid.png");
             if (window.CaptureScreen() is { } screen) Save(screen, "screen-mid.png");
+            PressUnload();
         };
         half.Start();
         var end = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
@@ -343,6 +364,11 @@ internal sealed class SelfTest(
                 loaded = model.Models.Select(loaded => loaded.Name),
                 requests = model.Requests.Count,
                 platform = model.Platform,
+                server = model.ServerName,
+                unload = model.Unload.Kind.ToString(),
+                elapsed = model.Snapshot.PhaseElapsed,
+                loadFraction = model.Snapshot.LoadFraction,
+                notices = model.VisibleNotices.Select(notice => notice.Text),
             }),
         }));
     }
@@ -369,6 +395,7 @@ internal sealed class SelfTest(
             alwaysOnTop = window.IsAlwaysOnTop,
             menu = menu().Snapshot(),
             marks = Marks.All,
+            unloadTest = unloadResult,
             memory = Memory(),
             lastModel = JsonSerializer.Deserialize<JsonElement>(new SharedFrame(Sharing.HostName, Sharing.AppVersion, hub.Monitor.Model).Encoded()),
         };

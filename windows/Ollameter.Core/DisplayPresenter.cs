@@ -59,13 +59,24 @@ public sealed class DisplayPresenter
                 lastGeneratingAt = null;
                 result.Fraction = 0;
                 result.Tint = Tint.None;
-                result.Summary = "Ollama is not running";
+                result.Summary = ModelServer.NotRunning(model.Servers);
                 break;
 
             case Phase.Loading:
                 result.Tint = Tint.Gpu;
                 result.Text = "load";
-                result.Summary = "Ollama is loading a model";
+                result.Summary = snapshot.LoadFraction is { } loaded
+                    ? $"{model.ServerName} is loading a model, {Format.Percent(loaded)} done"
+                    : $"{model.ServerName} is loading a model";
+                break;
+
+            case Phase.Generating when snapshot.UnmeasuredRequests is not null:
+                // There's no speed to show or to hold afterwards, and one left from another server would mislead.
+                lastTps = null;
+                lastGeneratingAt = null;
+                result.Tint = Tint.Gpu;
+                result.Text = "busy";
+                result.Summary = $"{model.ServerName} is working, GPU {Format.Percent(gpu)}";
                 break;
 
             case Phase.Generating:
@@ -102,8 +113,8 @@ public sealed class DisplayPresenter
             case Phase.Idle:
                 ApplyHold(result, now);
                 result.Summary = model.Models.Count == 0
-                    ? "Ollama is idle with no model loaded"
-                    : $"Ollama is idle with {model.Models[0].Name} loaded";
+                    ? $"{model.ServerName} is idle with no model loaded"
+                    : $"{model.ServerName} is idle with {model.Models[0].Name} loaded";
                 break;
         }
         return result;

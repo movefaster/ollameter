@@ -47,6 +47,28 @@ public sealed record LiveSnapshot
     [JsonPropertyName("generatedTokens")] public int? GeneratedTokens { get; set; }
     [JsonPropertyName("liveTPS")] public double? LiveTps { get; set; }
     [JsonPropertyName("phaseElapsed")] public double? PhaseElapsed { get; set; }
+
+    /// <summary>
+    /// How many requests are running on a server that gives no live figures for them. It can't say whether they're
+    /// reading or generating either, so the phase is generating, which every version of the app knows.
+    /// </summary>
+    [JsonPropertyName("unmeasuredRequests")] public int? UnmeasuredRequests { get; set; }
+    /// <summary>The model being loaded, how much of that is done, from 0 to 1, and which part it's on, where the server says.</summary>
+    [JsonPropertyName("loadModel")] public string? LoadModel { get; set; }
+    [JsonPropertyName("loadFraction")] public double? LoadFraction { get; set; }
+    [JsonPropertyName("loadStage")] public string? LoadStage { get; set; }
+
+    /// <summary>What a loading model is waiting on. Ollama doesn't say, and neither might a newer server.</summary>
+    [JsonIgnore]
+    public string LoadDetail => LoadStage switch
+    {
+        "queued" => "Waiting to load the model.",
+        "preparing" or "initializing" => "Getting ready to load the model.",
+        "compiling" => "Compiling the model for the GPU.",
+        "optimizing" => "Tuning the model for the GPU.",
+        "finalizing" => "Finishing up.",
+        _ => "Moving the model into memory.",
+    };
 }
 
 public sealed record CompletedRequest
@@ -63,6 +85,8 @@ public sealed record CompletedRequest
     [JsonPropertyName("generationMilliseconds")] public double GenerationMilliseconds { get; set; }
     [JsonPropertyName("generationTPS")] public double GenerationTps { get; set; }
 
+    /// <summary>The generated tokens that the generation time covers, where that isn't all of them.</summary>
+    [JsonIgnore] public int? TimedTokens { get; set; }
     [JsonIgnore] public int CachedTokens => Math.Max(0, PromptTokens - EvaluatedTokens);
     [JsonIgnore] public double CacheFraction => PromptTokens > 0 ? (double)CachedTokens / PromptTokens : 0;
     [JsonIgnore] public double TotalMilliseconds => PromptMilliseconds + GenerationMilliseconds;
@@ -113,6 +137,11 @@ public sealed class SessionStats
     [JsonPropertyName("firstTokenMin"), JsonInclude] public double? FirstTokenMin { get; private set; }
     [JsonPropertyName("firstTokenMax"), JsonInclude] public double? FirstTokenMax { get; private set; }
     [JsonPropertyName("firstTokenSum"), JsonInclude] internal double FirstTokenSum { get; private set; }
+    /// <summary>
+    /// When counting began, for servers whose history can't be read back to the model's load. Null means the
+    /// statistics cover everything since the model loaded.
+    /// </summary>
+    [JsonPropertyName("since")] public DateTimeOffset? Since { get; set; }
 
     [JsonIgnore] public double? FirstTokenAverage => Requests > 0 ? FirstTokenSum / Requests : null;
     [JsonIgnore] public double? CacheFraction => PromptTokens > 0 ? (double)CachedTokens / PromptTokens : null;
@@ -142,7 +171,7 @@ public sealed class SessionStats
         if (request.EvaluatedTokens >= PromptMinTokens)
             Prompt.Record(request.EvaluatedTokens, request.PromptMilliseconds, request.PromptTps);
         if (request.GeneratedTokens >= GenerationMinTokens)
-            Generation.Record(request.GeneratedTokens, request.GenerationMilliseconds, request.GenerationTps);
+            Generation.Record(request.TimedTokens ?? request.GeneratedTokens, request.GenerationMilliseconds, request.GenerationTps);
     }
 
     public SessionStats Clone()
@@ -229,6 +258,10 @@ public sealed record LoadedModel
     [JsonPropertyName("expiresAt")] public DateTimeOffset? ExpiresAt { get; set; }
     [JsonPropertyName("parameterSize")] public string? ParameterSize { get; set; }
     [JsonPropertyName("quantization")] public string? Quantization { get; set; }
+    /// <summary>The server running it, as a <see cref="ModelServer"/> name. Null means Ollama.</summary>
+    [JsonPropertyName("server")] public string? Server { get; set; }
+    /// <summary>The part of <see cref="Size"/> kept in RAM and copied to the GPU as it's needed. Only Magnitude does this.</summary>
+    [JsonPropertyName("sizeRAM")] public ulong? SizeRam { get; set; }
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<MemoryPressure>))]
@@ -275,6 +308,17 @@ public sealed class MeterViewModel
     [JsonPropertyName("promptCache")] public PromptCacheState? PromptCache { get; set; }
     [JsonPropertyName("tpsHistory")] public List<double> TpsHistory { get; set; } = [];
     [JsonPropertyName("gpuHistory")] public List<double> GpuHistory { get; set; } = [];
+    /// <summary>
+    /// The server these numbers come from, as a <see cref="ModelServer"/> name. A computer that runs more than one
+    /// shows whichever is busiest. Null means Ollama, which is all that early versions read.
+    /// </summary>
+    [JsonPropertyName("server")] public string? Server { get; set; }
+    /// <summary>Every server this computer reads. Null means Ollama alone.</summary>
+    [JsonPropertyName("servers")] public List<string>? Servers { get; set; }
+
+    [JsonIgnore] public string ServerName => ModelServer.DisplayName(Server);
+    /// <summary>True when the computer reads more than one server, so each model's server is worth naming.</summary>
+    [JsonIgnore] public bool NamesServers => Servers is { Count: > 1 };
 
     // The unload button and the remote source belong to the computer showing the window, so they aren't shared.
     [JsonIgnore] public UnloadState Unload { get; set; } = UnloadState.Ready;
@@ -313,6 +357,10 @@ public sealed class MeterViewModel
             return result;
         }
     }
+
+    /// <summary>The speed of the latest request long enough to measure, for a server that gives no live one.</summary>
+    [JsonIgnore]
+    public double? LastMeasuredTps => Requests.FirstOrDefault(request => request.GeneratedTokens >= SessionStats.GenerationMinTokens)?.GenerationTps;
 
     /// <summary>Generation energy per token, available only during generation and the short gaps between requests.</summary>
     [JsonIgnore]

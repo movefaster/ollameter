@@ -195,7 +195,7 @@ internal sealed class SourceSection : Border
         var manyModels = model.Models.Count > 1;
         modelsLine!.Show(manyModels);
         models!.Show(manyModels);
-        if (manyModels) models!.Update(model.Models, model.Now);
+        if (manyModels) models!.Update(model.Models, model.Now, model.NamesServers);
         var visibleNotices = model.VisibleNotices;
         noticesLine!.Show(visibleNotices.Count > 0);
         notices!.Show(visibleNotices.Count > 0);
@@ -205,7 +205,15 @@ internal sealed class SourceSection : Border
         if (model.Requests.Count > 0) requests!.Update(model.Requests.Take(6).ToList(), model.Now);
         footer!.Show(model.Stats.Requests > 0);
         footer!.Set(
-            $"Since this model loaded: {Format.Integer(model.Stats.Requests)} requests, {Format.Integer(model.Stats.GeneratedTokens)} tokens generated");
+            $"{Since(model)}: {Format.Integer(model.Stats.Requests)} requests, {Format.Integer(model.Stats.GeneratedTokens)} tokens generated");
+    }
+
+    /// <summary>Counting starts when the model loads, or later where the server's history doesn't go back that far.</summary>
+    private static string Since(MeterViewModel model)
+    {
+        if (model.Stats.Since is not { } since) return "Since this model loaded";
+        var local = since.ToLocalTime();
+        return "Since " + (local.Date == model.Now.ToLocalTime().Date ? $"{local:t}" : $"{local:M} {local:t}");
     }
 }
 
@@ -223,6 +231,7 @@ internal sealed class HeaderView : Stack
     private readonly FlatButton close;
     private readonly Grid modelRow;
     private readonly TextBlock modelName;
+    private readonly TextBlock serverTag;
     private readonly UnloadButton unload;
     private readonly TextBlock details;
 
@@ -250,7 +259,16 @@ internal sealed class HeaderView : Stack
         unload = new UnloadButton(theme);
         unload.Pressed += name => onUnload(name);
         unload.Margin = new Thickness(8, 0, 0, 0);
-        modelRow = Ui.Columns((Ui.Star, modelName), (Ui.Auto, unload));
+        serverTag = Ui.Text(11, theme.Ink2);
+        serverTag.TextTrimming = TextTrimming.None;
+        serverTag.VerticalAlignment = VerticalAlignment.Center;
+        serverTag.Margin = new Thickness(6, 1, 0, 0);
+        // The tag follows the name, which gives way first when there isn't room for both.
+        var named = new DockPanel { LastChildFill = true, HorizontalAlignment = HorizontalAlignment.Left };
+        DockPanel.SetDock(serverTag, Dock.Right);
+        named.Children.Add(serverTag);
+        named.Children.Add(modelName);
+        modelRow = Ui.Columns((Ui.Star, named), (Ui.Auto, unload));
         // Keeps the window from changing height when the button comes and goes.
         modelRow.MinHeight = UnloadButton.ButtonHeight;
 
@@ -292,9 +310,15 @@ internal sealed class HeaderView : Stack
         close.Show(controls is not null);
 
         modelRow.Show(model.Remote?.Problem is null);
-        modelName.Set(model.Models.FirstOrDefault()?.Name ?? "No model loaded");
+        var first = model.Models.FirstOrDefault();
+        // A model on its way in is the one the window is about, even if the other server has one loaded.
+        var loading = model.Snapshot.Phase == Phase.Loading ? model.Snapshot.LoadModel : null;
+        modelName.Set(loading ?? first?.Name ?? "No model loaded");
+        // A computer with more than one server says which one this model is on, in the compact window too.
+        serverTag.Show(model.NamesServers && (loading ?? first?.Name) is not null);
+        serverTag.Set(ModelServer.DisplayName(loading is null ? first?.Server : model.Server));
         // Sharing is read-only, so only this PC's models can be unloaded.
-        var unloadable = model.Remote is null && model.Models.Count > 0;
+        var unloadable = model.Remote is null && loading is null && model.Models.Count > 0;
         unload.Visibility = unloadable ? Visibility.Visible : Visibility.Collapsed;
         if (unloadable) unload.Update(model, model.Models[0].Name);
 
@@ -305,11 +329,12 @@ internal sealed class HeaderView : Stack
 
     private static string Details(MeterViewModel model)
     {
-        if (model.Models.FirstOrDefault() is not { } loaded) return model.Version is { } version ? $"Ollama {version}" : "Ollama";
+        if (model.Snapshot.LoadModel is not null || model.Models.FirstOrDefault() is not { } loaded) return model.Version is { } version ? $"{model.ServerName} {version}" : model.ServerName;
         var parts = new List<string>();
         if (loaded.ParameterSize is { } parameters) parts.Add(parameters);
         if (loaded.Quantization is { } quantization) parts.Add(quantization);
         if (loaded.ContextLength is { } context) parts.Add($"{Format.CompactTokens(context)} ctx");
+        if (loaded.SizeRam is { } ram && ram < loaded.Size) parts.Add($"{Format.Bytes(loaded.Size - ram)} on GPU, {Format.Bytes(ram)} in RAM");
         if (loaded.ExpiresAt is { } expires && expires > model.Now)
             parts.Add($"unloads in {Format.Countdown((expires - model.Now).TotalSeconds)}");
         return string.Join(" · ", parts);
@@ -355,6 +380,7 @@ internal sealed class PhaseLabel : Stack
             Phase.Idle => ("Idle", theme.Muted),
             Phase.Loading => ("Loading model", theme.Prompt),
             Phase.Prefill => ("Reading prompt", theme.Prompt),
+            Phase.Generating when model.Snapshot.UnmeasuredRequests is not null => ("Working", theme.Generation),
             _ => ("Generating", theme.Generation),
         };
     }
@@ -384,8 +410,8 @@ internal sealed class HostLabel : Stack
         name.Set(heading.Host);
         local.Show(heading.IsLocal);
         ToolTip = heading.IsLocal
-            ? "This PC's Ollama. Right-click the tray icon to choose which computers to show."
-            : $"{heading.Host}'s Ollama. Right-click the tray icon to choose which computers to show.";
+            ? "This PC. Right-click the tray icon to choose which computers to show."
+            : $"{heading.Host}. Right-click the tray icon to choose which computers to show.";
         System.Windows.Automation.AutomationProperties.SetName(this, heading.IsLocal ? $"{heading.Host}, this PC" : heading.Host);
     }
 }
@@ -443,8 +469,8 @@ internal sealed class UnloadButton : Border
             Look.Ready or Look.Confirming =>
                 $"Unload {modelName} from memory now. Its saved prompts go too, so the next request reads its whole prompt again.",
             Look.Working => "Available when the model is idle.",
-            Look.Unloading => "Waiting for Ollama to free the model's memory.",
-            _ => "Ollama didn't unload the model. Click to try again.",
+            Look.Unloading => $"Waiting for {model.ServerName} to free the model's memory.",
+            _ => $"{model.ServerName} didn't unload the model. Click to try again.",
         };
         var isWarning = look is Look.Confirming or Look.Failed;
         eject.Show(!isWarning);
@@ -505,19 +531,24 @@ internal sealed class HeroView : Stack
     {
         var phase = model.Display.DisplayPhase;
         var snapshot = model.Snapshot;
+        // A server that gives no live figures keeps the last request's speed up while it works on the next.
+        var unmeasured = phase == Phase.Generating && snapshot.UnmeasuredRequests is not null;
         // True when the number shown is a remembered speed rather than one being measured now.
-        var historic = phase == Phase.Idle || (phase == Phase.Generating && snapshot.Phase != Phase.Generating);
+        var historic = phase == Phase.Idle || unmeasured || (phase == Phase.Generating && snapshot.Phase != Phase.Generating);
         var text = phase switch
         {
             Phase.Offline => "–",
             Phase.Idle => model.Requests.FirstOrDefault() is { } last ? Format.Tps(last.GenerationTps) : "–",
-            Phase.Loading => "…",
+            Phase.Loading => snapshot.LoadFraction is { } loaded ? Format.Percent(loaded) : "…",
+            Phase.Generating when unmeasured => model.LastMeasuredTps is { } last ? Format.Tps(last) : "…",
             Phase.Prefill => snapshot.PromptFraction is { } fraction ? Format.Percent(fraction) : "…",
             _ => (snapshot.LiveTps ?? model.Display.HeldTps) is { } tps ? Format.Tps(tps) : "…",
         };
         var unitText = phase switch
         {
             Phase.Prefill => "of prompt",
+            Phase.Loading => snapshot.LoadFraction is null ? null : "loaded",
+            Phase.Generating when unmeasured && model.LastMeasuredTps is null => null,
             Phase.Generating => "t/s",
             Phase.Idle => model.Requests.Count == 0 ? null : "t/s",
             _ => null,
@@ -546,10 +577,11 @@ internal sealed class HeroView : Stack
         switch (phase)
         {
             case Phase.Offline:
-                if (model.Remote is not { } remote) return "Ollama isn't running on this PC.";
-                return remote.Problem ?? $"Ollama isn't running on {remote.Host}.";
+                var notRunning = ModelServer.NotRunning(model.Servers);
+                if (model.Remote is not { } remote) return $"{notRunning} on this PC.";
+                return remote.Problem ?? $"{notRunning} on {remote.Host}.";
             case Phase.Loading:
-                return "Moving the model into memory.";
+                return snapshot.LoadDetail;
             case Phase.Idle:
                 return model.Requests.FirstOrDefault() is { } last
                     ? $"Last request · {Format.Integer(last.GeneratedTokens)} tokens"
@@ -561,6 +593,14 @@ internal sealed class HeroView : Stack
                         parts.Add($"{Format.Integer(done)} of {Format.Integer(total)} new tokens");
                     if (snapshot.PromptTps is { } tps) parts.Add($"{Format.Tps(tps)} t/s");
                     if (snapshot.EtaSeconds is { } eta) parts.Add($"{Format.Duration(eta)} left");
+                    return string.Join(" · ", parts);
+                }
+            case Phase.Generating when snapshot.UnmeasuredRequests is { } running:
+                {
+                    var parts = new List<string>();
+                    if (running > 1) parts.Add($"{running} requests");
+                    if (snapshot.PhaseElapsed is { } elapsed) parts.Add($"{Format.Duration(elapsed)} so far");
+                    parts.Add(model.LastMeasuredTps is null ? "speed shows when it's done" : "last measured speed");
                     return string.Join(" · ", parts);
                 }
             default:
@@ -984,11 +1024,12 @@ internal sealed class ModelsView : Stack
         Children.Add(rows);
     }
 
-    public void Update(List<LoadedModel> models, DateTimeOffset now)
+    public void Update(List<LoadedModel> models, DateTimeOffset now, bool namesServers)
     {
         var lines = models.Select(model =>
         {
             var summary = Format.Bytes(model.Size);
+            if (namesServers) summary = $"{ModelServer.DisplayName(model.Server)} · {summary}";
             if (model.ExpiresAt is { } expires && expires > now) summary += $" · {Format.Countdown((expires - now).TotalSeconds)}";
             return (model.Name, summary);
         }).ToList();

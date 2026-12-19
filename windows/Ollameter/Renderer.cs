@@ -110,6 +110,39 @@ internal static class Fixtures
         return Presented(model);
     }
 
+    /// <summary>A PC that runs Magnitude as well as Ollama, with Magnitude shown.</summary>
+    public static MeterViewModel Magnitude(Phase phase, int running = 1)
+    {
+        var model = Base();
+        model.Server = ModelServer.Magnitude;
+        model.Servers = [ModelServer.Ollama, ModelServer.Magnitude];
+        model.Version = "0.3.41";
+        model.PromptCache = null;
+        model.Stats.Since = model.Now.AddMinutes(-42);
+        model.Models =
+        [
+            new LoadedModel
+            {
+                Name = "Qwen3 Next 80B A3B", Size = 48_210_330_812, SizeVram = 48_210_330_812, SizeRam = 26_843_545_600,
+                ContextLength = 262_144, Quantization = "UD-Q4_K_XL", Server = ModelServer.Magnitude,
+            },
+        ];
+        model.Snapshot.Phase = phase;
+        if (phase == Phase.Generating)
+        {
+            model.Snapshot.UnmeasuredRequests = running;
+            model.Snapshot.PhaseElapsed = 14.2;
+        }
+        if (phase == Phase.Loading)
+        {
+            model.Models = [];
+            model.Requests = [];
+            model.Stats = new SessionStats();
+            model.Snapshot = new LiveSnapshot { Phase = phase, LoadModel = "Qwen3 Next 80B A3B", LoadFraction = 0.62, LoadStage = "loading_weights" };
+        }
+        return Presented(model);
+    }
+
     /// <summary>Another computer's numbers, as they arrive in its frames.</summary>
     public static MeterViewModel Remote(MeterViewModel model, string host, bool mac, string? modelName = null)
     {
@@ -179,6 +212,10 @@ internal static class Renderer
             ("idle-confirm-unload", [Fixtures.Idle(UnloadState.Confirming)], false),
             ("offline", [Fixtures.Offline()], false),
             ("crowded", [Fixtures.Crowded()], false),
+            ("magnitude-working", [Fixtures.Magnitude(Phase.Generating)], false),
+            ("magnitude-loading", [Fixtures.Magnitude(Phase.Loading)], false),
+            ("magnitude-idle", [Fixtures.Magnitude(Phase.Idle)], false),
+            ("compact-magnitude-working", [Fixtures.Magnitude(Phase.Generating, running: 2)], true),
             ("compact-generating", [Fixtures.Generating()], true),
             ("compact-prefill", [Fixtures.Prefill()], true),
             ("compact-offline", [Fixtures.Offline()], true),

@@ -7,20 +7,25 @@ namespace Ollameter;
 
 internal readonly record struct RunnerProcess(int Pid, int Port);
 
-internal sealed record ProcessScan(bool OllamaRunning, IReadOnlyList<RunnerProcess> Runners)
+internal sealed record ProcessScan(bool OllamaRunning, IReadOnlyList<RunnerProcess> Runners, IReadOnlyList<int> MagnitudeEngines)
 {
-    public static readonly ProcessScan None = new(false, []);
+    public static readonly ProcessScan None = new(false, [], []);
 
+    /// <summary>Whether Ollama and its runners are the same, which says when its loaded models may have changed.</summary>
     public bool SameAs(ProcessScan other) => OllamaRunning == other.OllamaRunning && Runners.SequenceEqual(other.Runners);
 }
 
-/// <summary>Finds Ollama and its llama-server runners. Each runner listens on a random port named in its arguments.</summary>
+/// <summary>
+/// Finds Ollama and its llama-server runners, and Magnitude's inference engine. Each runner listens on a random
+/// port named in its arguments.
+/// </summary>
 internal static class ProcessProbe
 {
     public static ProcessScan Scan()
     {
         var running = false;
         var runners = new List<RunnerProcess>();
+        var engines = new List<int>();
         foreach (var process in Process.GetProcesses())
         {
             using (process)
@@ -36,10 +41,14 @@ internal static class ProcessProbe
                 {
                     runners.Add(new RunnerProcess(process.Id, port));
                 }
+                else if (name.Equals("magnitude-inference", StringComparison.OrdinalIgnoreCase))
+                {
+                    engines.Add(process.Id);
+                }
             }
         }
         runners.Sort((first, second) => first.Pid.CompareTo(second.Pid));
-        return new ProcessScan(running, runners);
+        return new ProcessScan(running, runners, engines);
     }
 
     private static int? Port(int pid)
@@ -360,7 +369,7 @@ internal sealed class HardwareSampler
     public Task<ProcessScan> Scan() => Run(ProcessProbe.Scan);
 
     /// <summary>GPU load is always read for the tray icon. The rest is only needed while someone can see it.</summary>
-    public Task<(HardwareSample Sample, RunnerStats? Runner)> Sample(bool detail, IReadOnlyList<RunnerProcess> runners) =>
+    public Task<(HardwareSample Sample, RunnerStats? Runner)> Sample(bool detail, IReadOnlyList<int> runners) =>
         Run(() =>
         {
             var gpu = ReadGpu(detail);
@@ -401,7 +410,7 @@ internal sealed class HardwareSampler
         }
     }
 
-    private RunnerStats? RunnerStatsFor(IReadOnlyList<RunnerProcess> runners)
+    private RunnerStats? RunnerStatsFor(IReadOnlyList<int> runners)
     {
         if (runners.Count == 0)
         {
@@ -414,10 +423,10 @@ internal sealed class HardwareSampler
         var next = new Dictionary<int, (DateTime, ulong)>();
         foreach (var runner in runners)
         {
-            if (ProcessProbe.Usage(runner.Pid) is not { } usage) continue;
+            if (ProcessProbe.Usage(runner) is not { } usage) continue;
             totalResident += usage.Resident;
-            next[runner.Pid] = (now, usage.CpuTime);
-            if (cpuBaselines.TryGetValue(runner.Pid, out var baseline) && usage.CpuTime >= baseline.CpuTime)
+            next[runner] = (now, usage.CpuTime);
+            if (cpuBaselines.TryGetValue(runner, out var baseline) && usage.CpuTime >= baseline.CpuTime)
             {
                 var elapsed = (now - baseline.Time).TotalSeconds;
                 if (elapsed > 0)
